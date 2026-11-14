@@ -22,7 +22,7 @@ Inspired by [AltTab](https://github.com/lwouis/alt-tab-macos), but much smaller:
 - Shows minimized windows (marked with `◦`) and windows of hidden apps, and restores them when you select them
 - Keyboard: <kbd>⇥</kbd> / <kbd>⇧</kbd><kbd>⇥</kbd> / arrow keys to move, release <kbd>⌘</kbd> to switch, <kbd>Esc</kbd> to cancel
 - Mouse: click a row to switch to it
-- Menu bar item with **Launch at Login** and **Quit**
+- Menu bar item with **Launch at Login**, a **Natural Scrolling** toggle and **Quit**
 - Only needs the Accessibility permission
 
 ## Requirements

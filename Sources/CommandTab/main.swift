@@ -12,6 +12,120 @@ func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CG
 @_silgen_name("CGSSetSymbolicHotKeyEnabled")
 func CGSSetSymbolicHotKeyEnabled(_ hotKey: Int32, _ enabled: Bool) -> CGError
 
+/// Element kimliğinden AXUIElement üretir; başka Space'lerdeki (ör. tam ekran) pencereleri
+/// bulmak için gerekli, çünkü kAXWindows yalnızca etkin Space'teki pencereleri döndürür.
+@_silgen_name("_AXUIElementCreateWithRemoteToken")
+func _AXUIElementCreateWithRemoteToken(_ data: CFData) -> Unmanaged<AXUIElement>?
+
+/// Belirli bir pencereyi, bulunduğu Space'e geçerek öne getirir (SkyLight, runtime'da çözülür).
+enum WindowFronter {
+    private typealias GetPSN = @convention(c) (pid_t, UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus
+    private typealias SetFront = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, CGWindowID, UInt32) -> Int32
+
+    private static let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+    private static let getPSN: GetPSN? = dlsym(rtldDefault, "GetProcessForPID")
+        .map { unsafeBitCast($0, to: GetPSN.self) }
+    private static let setFront: SetFront? = dlsym(rtldDefault, "_SLPSSetFrontProcessWithOptions")
+        .map { unsafeBitCast($0, to: SetFront.self) }
+
+    /// Başarılıysa true; değilse çağıran NSRunningApplication.activate'e düşer.
+    static func bringToFront(pid: pid_t, window: CGWindowID) -> Bool {
+        guard window != 0, let getPSN, let setFront else { return false }
+        var psn = ProcessSerialNumber()
+        guard getPSN(pid, &psn) == noErr else { return false }
+        return setFront(&psn, window, 0x200 /* userGenerated */) == 0
+    }
+}
+
+// MARK: - Diğer Space'lerdeki pencereler
+
+/// Tüm Space'lerdeki pencereleri arka planda tarayıp saklar. Tarama uygulama başına ~1000 AX
+/// çağrısı gerektirdiği için ⌘⇥ anında değil; Space/uygulama değişimlerinde yapılır.
+enum SpaceWindowCache {
+    private static let queue = DispatchQueue(label: "local.commandtab.scan", qos: .userInitiated)
+    // Aşağıdakilere yalnızca main thread'den erişilir
+    private static var byPid: [pid_t: [AXUIElement]] = [:]
+    private static var scanning = false
+    private static var dirty = false
+
+    static func windows(for pid: pid_t) -> [AXUIElement] { byPid[pid] ?? [] }
+
+    static func refresh() {
+        if scanning { dirty = true; return }
+        scanning = true
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        let pids = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && $0.processIdentifier != myPid }
+            .map(\.processIdentifier)
+        queue.async {
+            var found: [pid_t: [AXUIElement]] = [:]
+            for pid in pids { found[pid] = scan(pid) }
+            DispatchQueue.main.async {
+                byPid = found
+                scanning = false
+                if dirty { dirty = false; refresh() }
+            }
+        }
+    }
+
+    private static func scan(_ pid: pid_t) -> [AXUIElement] {
+        // Token düzeni (20 bayt): pid, 0, 'coco', element kimliği
+        var token = Data(count: 20)
+        token.replaceSubrange(0..<4, with: withUnsafeBytes(of: pid) { Data($0) })
+        token.replaceSubrange(8..<12, with: withUnsafeBytes(of: Int32(0x636f_636f)) { Data($0) })
+        var result: [AXUIElement] = []
+        for id: UInt64 in 0..<1000 {
+            token.replaceSubrange(12..<20, with: withUnsafeBytes(of: id) { Data($0) })
+            guard let el = _AXUIElementCreateWithRemoteToken(token as CFData)?.takeRetainedValue() else { continue }
+            AXUIElementSetMessagingTimeout(el, 0.15)
+            var value: CFTypeRef?
+            let err = AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &value)
+            if err == .cannotComplete { break } // uygulama yanıt vermiyor; 1000 kez bekleme
+            if let subrole = value as? String,
+               subrole == kAXStandardWindowSubrole || subrole == kAXDialogSubrole {
+                result.append(el)
+            }
+        }
+        return result
+    }
+}
+
+// MARK: - Natural Scroll
+
+/// Sistem Ayarları'ndaki "Doğal kaydırma" ayarı. Değişikliği anında uygulamak için
+/// PreferencePanesSupport içindeki private fonksiyonlar runtime'da yüklenir.
+enum NaturalScroll {
+    private typealias Getter = @convention(c) () -> Bool
+    private typealias Setter = @convention(c) (Bool) -> Void
+
+    private static let handle = dlopen(
+        "/System/Library/PrivateFrameworks/PreferencePanesSupport.framework/PreferencePanesSupport", RTLD_LAZY)
+    private static let getter: Getter? = handle.flatMap { dlsym($0, "swipeScrollDirection") }
+        .map { unsafeBitCast($0, to: Getter.self) }
+    private static let setter: Setter? = handle.flatMap { dlsym($0, "setSwipeScrollDirection") }
+        .map { unsafeBitCast($0, to: Setter.self) }
+
+    static var isAvailable: Bool { setter != nil }
+
+    static var isEnabled: Bool {
+        if let getter { return getter() }
+        return UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?[
+            "com.apple.swipescrolldirection"] as? Bool ?? true
+    }
+
+    static func set(_ enabled: Bool) {
+        // Kalıcı olması için global domain'e de yaz; setter yalnızca anında uygular
+        let key = "com.apple.swipescrolldirection" as CFString
+        CFPreferencesSetValue(key, enabled as CFBoolean, kCFPreferencesAnyApplication,
+                              kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        setter?(enabled)
+        // Sistem Ayarları açıksa güncellensin
+        DistributedNotificationCenter.default().postNotificationName(
+            .init("SwipeScrollDirectionDidChangeNotification"), object: nil, deliverImmediately: true)
+    }
+}
+
 // MARK: - Ayarlar
 
 enum Config {
@@ -31,6 +145,7 @@ enum Config {
 
 struct WindowItem {
     let element: AXUIElement
+    let windowID: CGWindowID
     let app: NSRunningApplication
     let title: String
     let minimized: Bool
@@ -59,7 +174,12 @@ enum WindowLister {
         where app.activationPolicy == .regular && app.processIdentifier != myPid {
             let appEl = AXUIElementCreateApplication(app.processIdentifier)
             AXUIElementSetMessagingTimeout(appEl, 0.15) // donmuş uygulamalar bizi bekletmesin
-            guard let windows: [AXUIElement] = axValue(appEl, kAXWindowsAttribute) else { continue }
+            // kAXWindows yalnızca etkin Space'i verir; diğer Space'lerdekileri önbellekten ekle
+            var windows: [AXUIElement] = axValue(appEl, kAXWindowsAttribute) ?? []
+            for cached in SpaceWindowCache.windows(for: app.processIdentifier)
+            where !windows.contains(where: { CFEqual($0, cached) }) {
+                windows.append(cached)
+            }
 
             for win in windows {
                 let subrole: String? = axValue(win, kAXSubroleAttribute)
@@ -73,7 +193,7 @@ enum WindowLister {
                 // Görünenler z-sırasına göre, sonra gizli uygulamalar, en sonda küçültülmüşler
                 let rank = zOrder[wid] ?? (minimized ? 200_000 : 100_000)
 
-                let item = WindowItem(element: win, app: app,
+                let item = WindowItem(element: win, windowID: wid, app: app,
                                       title: title.isEmpty ? (app.localizedName ?? "") : title,
                                       minimized: minimized)
                 result.append((item, rank))
@@ -88,9 +208,12 @@ enum WindowLister {
         if item.minimized {
             AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         }
+        // Pencere başka bir Space'teyse (ör. tam ekran) o Space'e geçilmesini sağlar
+        if !WindowFronter.bringToFront(pid: item.app.processIdentifier, window: item.windowID) {
+            item.app.activate(options: [])
+        }
         AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
         AXUIElementPerformAction(win, kAXRaiseAction as CFString)
-        item.app.activate(options: [])
         // Uygulama aktive olurken kendi ön penceresini öne alabiliyor; tekrar yükselt.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
             AXUIElementPerformAction(win, kAXRaiseAction as CFString)
@@ -305,16 +428,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var tap = HotKeyTap(switcher: switcher)
     private var statusItem: NSStatusItem!
     private var loginItem: NSMenuItem!
+    private var scrollItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ note: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "⌘⇥"
 
         let menu = NSMenu()
+        menu.autoenablesItems = false  // scrollItem.isEnabled'ın geçerli olması için
         loginItem = NSMenuItem(title: "Girişte Başlat", action: #selector(toggleLogin), keyEquivalent: "")
         loginItem.target = self
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(loginItem)
+        scrollItem = NSMenuItem(title: "Doğal Kaydırma", action: #selector(toggleNaturalScroll), keyEquivalent: "")
+        scrollItem.target = self
+        scrollItem.isEnabled = NaturalScroll.isAvailable
+        menu.addItem(scrollItem)
+        menu.delegate = self
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Çıkış", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
@@ -337,6 +467,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startTap() {
         if !tap.start() { NSLog("CommandTab: event tap oluşturulamadı") }
+
+        // Diğer Space'lerdeki pencereleri güncel tut
+        SpaceWindowCache.refresh()
+        let nc = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.activeSpaceDidChangeNotification,
+                     NSWorkspace.didActivateApplicationNotification,
+                     NSWorkspace.didLaunchApplicationNotification] {
+            nc.addObserver(forName: name, object: nil, queue: .main) { _ in SpaceWindowCache.refresh() }
+        }
     }
 
     func applicationWillTerminate(_ note: Notification) {
@@ -349,6 +488,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             else { try SMAppService.mainApp.register() }
         } catch { NSLog("CommandTab login item: \(error)") }
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+
+    @objc private func toggleNaturalScroll() {
+        NaturalScroll.set(!NaturalScroll.isEnabled)
+        scrollItem.state = NaturalScroll.isEnabled ? .on : .off
+    }
+}
+
+extension AppDelegate: NSMenuDelegate {
+    /// Ayar Sistem Ayarları'ndan da değişebileceği için menü her açıldığında tazele.
+    func menuWillOpen(_ menu: NSMenu) {
+        scrollItem.state = NaturalScroll.isEnabled ? .on : .off
     }
 }
 
