@@ -22,7 +22,8 @@ Inspired by [AltTab](https://github.com/lwouis/alt-tab-macos), but much smaller:
 - Shows minimized windows (marked with `◦`) and windows of hidden apps, and restores them when you select them
 - Keyboard: <kbd>⇥</kbd> / <kbd>⇧</kbd><kbd>⇥</kbd> / arrow keys to move, release <kbd>⌘</kbd> to switch, <kbd>Esc</kbd> to cancel
 - Mouse: click a row to switch to it
-- Menu bar item with **Launch at Login**, a **Natural Scrolling** toggle and **Quit**
+- Mouse: hold the **middle button** (wheel click) and drag left/right to switch desktops (Spaces), one desktop per drag, or drag down to open Mission Control
+- Menu bar item with **Launch at Login**, a **Natural Scrolling** toggle, a **Middle-Button Desktop Switching** toggle and **Quit**
 - Only needs the Accessibility permission
 
 ## Requirements
@@ -52,6 +53,11 @@ On first launch, grant permission in **System Settings → Privacy & Security �
 | <kbd>←</kbd> <kbd>↑</kbd> / <kbd>→</kbd> <kbd>↓</kbd> | Previous / next window |
 | Release <kbd>⌘</kbd> | Switch to the selected window |
 | <kbd>Esc</kbd> | Cancel |
+
+| Middle button + drag left / right | Move to the desktop on the left / right (one desktop per drag) |
+| Middle button + drag down | Open Mission Control |
+
+A middle click without dragging and an upward middle-button drag (e.g. browser autoscroll) still reach the app as usual. Desktop switching uses the system's **Move left/right a space** shortcuts (default <kbd>⌃</kbd><kbd>←</kbd> / <kbd>⌃</kbd><kbd>→</kbd>), so it respects a custom binding. Drag distance and direction are `swipeThreshold` and `swipeInverted` in `Config`.
 
 When you quit CommandTab, the native macOS <kbd>⌘</kbd><kbd>⇥</kbd> comes back.
 

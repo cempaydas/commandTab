@@ -12,6 +12,13 @@ func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CG
 @_silgen_name("CGSSetSymbolicHotKeyEnabled")
 func CGSSetSymbolicHotKeyEnabled(_ hotKey: Int32, _ enabled: Bool) -> CGError
 
+/// Desktop geçiş kısayollarının (79 = sola, 81 = sağa) tuşunu ve açık olup olmadığını okumak için.
+@_silgen_name("CGSGetSymbolicHotKeyValue")
+func CGSGetSymbolicHotKeyValue(_ hotKey: Int32, _ keyEquivalent: UnsafeMutablePointer<UniChar>,
+                               _ keyCode: UnsafeMutablePointer<UInt16>, _ modifiers: UnsafeMutablePointer<UInt32>) -> CGError
+@_silgen_name("CGSIsSymbolicHotKeyEnabled")
+func CGSIsSymbolicHotKeyEnabled(_ hotKey: Int32) -> Bool
+
 /// Element kimliğinden AXUIElement üretir; başka Space'lerdeki (ör. tam ekran) pencereleri
 /// bulmak için gerekli, çünkü kAXWindows yalnızca etkin Space'teki pencereleri döndürür.
 @_silgen_name("_AXUIElementCreateWithRemoteToken")
@@ -90,6 +97,126 @@ enum SpaceWindowCache {
     }
 }
 
+// MARK: - Desktop (Space) geçişi
+
+enum SpaceSwitcher {
+    static func missionControl() {
+        let url = URL(fileURLWithPath: "/System/Applications/Mission Control.app")
+        DispatchQueue.main.async {
+            NSWorkspace.shared.openApplication(at: url, configuration: .init()) { _, error in
+                if let error { NSLog("CommandTab Mission Control: \(error)") }
+            }
+        }
+    }
+
+    /// Sistemin "Bir alan sola/sağa git" kısayolunu (varsayılan ⌃← / ⌃→) tetikler.
+    /// Kısayol değiştirilmişse yenisini kullanır; kapatılmışsa geçici olarak açar.
+    static func move(right: Bool) {
+        let hotKey: Int32 = right ? 81 : 79
+        var keyCode = CGKeyCode(right ? Config.rightKey : Config.leftKey)
+        var flags: CGEventFlags = [.maskControl, .maskSecondaryFn, .maskNumericPad]
+        var ch: UniChar = 0, code: UInt16 = 0, mods: UInt32 = 0
+        if CGSGetSymbolicHotKeyValue(hotKey, &ch, &code, &mods) == .success, code < 0x80, mods != 0 {
+            keyCode = code
+            flags = CGEventFlags(rawValue: UInt64(mods))
+        }
+
+        let wasEnabled = CGSIsSymbolicHotKeyEnabled(hotKey)
+        if !wasEnabled { _ = CGSSetSymbolicHotKeyEnabled(hotKey, true) }
+        for down in [true, false] {
+            guard let e = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: down) else { continue }
+            e.flags = flags
+            e.setIntegerValueField(.eventSourceUserData, value: Config.syntheticMarker)
+            e.post(tap: .cghidEventTap)
+        }
+        if !wasEnabled {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { _ = CGSSetSymbolicHotKeyEnabled(hotKey, false) }
+        }
+    }
+}
+
+/// Orta tuş basılıyken yatay sürükleme = trackpad'deki desktop kaydırma hareketi.
+/// Aşağı sürükleme Mission Control'ü açar. Sürüklenmeden bırakılan orta tık ve yukarı
+/// sürükleme uygulamaya aynen iletilir.
+final class MiddleSwipe {
+    private enum State { case idle, pending, swiping, passthrough }
+    private var state = State.idle
+    private var start = CGPoint.zero
+
+    static var isEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: "middleSwipe") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "middleSwipe") }
+    }
+
+    /// nil dönerse olay yutulur.
+    func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        let pass = Unmanaged.passUnretained(event)
+        guard event.getIntegerValueField(.mouseEventButtonNumber) == Config.swipeButton,
+              event.getIntegerValueField(.eventSourceUserData) != Config.syntheticMarker
+        else { return pass }
+
+        let loc = event.location
+        switch type {
+        case .otherMouseDown:
+            guard Self.isEnabled else { state = .passthrough; return pass }
+            state = .pending
+            start = loc
+            return nil
+
+        case .otherMouseDragged:
+            switch state {
+            case .pending:
+                let dx = loc.x - start.x, dy = loc.y - start.y
+                if abs(dx) >= Config.swipeThreshold && abs(dx) > abs(dy) {
+                    state = .swiping
+                    SpaceSwitcher.move(right: (dx > 0) != Config.swipeInverted)
+                } else if dy >= Config.swipeThreshold {
+                    // Aşağı çekiş: Mission Control (CGEvent koordinatlarında y aşağı doğru artar)
+                    state = .swiping
+                    SpaceSwitcher.missionControl()
+                } else if -dy >= Config.swipeThreshold {
+                    // Yukarı sürükleme: uygulamaya ait (ör. otomatik kaydırma); basmayı geri ver
+                    state = .passthrough
+                    post(.otherMouseDown, at: start)
+                    return pass
+                }
+                return nil
+            case .swiping:
+                return nil // bir çekişte tek desktop; devamı yutulur
+            default:
+                return pass
+            }
+
+        case .otherMouseUp:
+            let old = state
+            state = .idle
+            switch old {
+            case .pending:
+                // Sürüklenmedi: normal orta tık
+                post(.otherMouseDown, at: start)
+                post(.otherMouseUp, at: start)
+                return nil
+            case .swiping:
+                return nil
+            default:
+                return pass
+            }
+
+        default:
+            return pass
+        }
+    }
+
+    private func post(_ type: CGEventType, at point: CGPoint) {
+        guard let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point,
+                              mouseButton: .center) else { return }
+        e.setIntegerValueField(.mouseEventButtonNumber, value: Config.swipeButton)
+        e.setIntegerValueField(.mouseEventClickState, value: 1)
+        e.setIntegerValueField(.eventSourceUserData, value: Config.syntheticMarker)
+        e.post(tap: .cghidEventTap)
+    }
+}
+
 // MARK: - Natural Scroll
 
 /// Sistem Ayarları'ndaki "Doğal kaydırma" ayarı. Değişikliği anında uygulamak için
@@ -139,6 +266,14 @@ enum Config {
     static let upKey: Int64 = 126
     /// Sistem sembolik kısayolları: 1 = ⌘⇥, 2 = ⌘⇧⇥
     static let nativeHotKeys: [Int32] = [1, 2]
+    /// Orta tuş (tekerlek tıklaması) ile desktop geçişi
+    static let swipeButton: Int64 = 2
+    /// Bir desktop geçmek için gereken yatay sürükleme (nokta)
+    static let swipeThreshold: CGFloat = 100
+    /// false: sağa çekmek sağdaki desktop'a götürür. true: trackpad gibi ters yön
+    static let swipeInverted = false
+    /// Kendi ürettiğimiz olayları tanımak için
+    static let syntheticMarker: Int64 = 0x436D_6454
 }
 
 // MARK: - Model
@@ -357,11 +492,14 @@ final class Switcher {
 final class HotKeyTap {
     private var tap: CFMachPort?
     private let switcher: Switcher
+    private let swipe = MiddleSwipe()
 
     init(switcher: Switcher) { self.switcher = switcher }
 
     func start() -> Bool {
         let mask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
+            | (1 << CGEventType.otherMouseDown.rawValue) | (1 << CGEventType.otherMouseUp.rawValue)
+            | (1 << CGEventType.otherMouseDragged.rawValue)
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
             eventsOfInterest: CGEventMask(mask),
@@ -415,6 +553,9 @@ final class HotKeyTap {
             }
             return nil
 
+        case .otherMouseDown, .otherMouseDragged, .otherMouseUp:
+            return swipe.handle(type: type, event: event)
+
         default:
             return Unmanaged.passUnretained(event)
         }
@@ -429,6 +570,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var loginItem: NSMenuItem!
     private var scrollItem: NSMenuItem!
+    private var swipeItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ note: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -444,6 +586,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         scrollItem.target = self
         scrollItem.isEnabled = NaturalScroll.isAvailable
         menu.addItem(scrollItem)
+        swipeItem = NSMenuItem(title: "Orta Tuşla Desktop Geçişi", action: #selector(toggleSwipe), keyEquivalent: "")
+        swipeItem.target = self
+        swipeItem.state = MiddleSwipe.isEnabled ? .on : .off
+        menu.addItem(swipeItem)
         menu.delegate = self
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Çıkış", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
@@ -488,6 +634,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             else { try SMAppService.mainApp.register() }
         } catch { NSLog("CommandTab login item: \(error)") }
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+
+    @objc private func toggleSwipe() {
+        MiddleSwipe.isEnabled.toggle()
+        swipeItem.state = MiddleSwipe.isEnabled ? .on : .off
     }
 
     @objc private func toggleNaturalScroll() {
